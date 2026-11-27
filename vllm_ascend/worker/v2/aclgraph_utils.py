@@ -231,7 +231,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             and not getattr(self.model_runner, "_sleep_graph_profile_only", False)
             and reuse_unsupported_reason(self.vllm_config, self.model_runner) is None
         )
-        pool_context = CaMemAllocator.get_instance().aclgraph_pool() if reusable else nullcontext(self.pool)
+        pool_context = CaMemAllocator.get_instance().cudagraph_pool() if reusable else nullcontext(self.pool)
         original_pool = self.pool
         try:
             with pool_context as pool, communicator_switch():
