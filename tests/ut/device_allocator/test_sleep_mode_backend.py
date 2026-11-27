@@ -3,7 +3,7 @@
 """Unit tests for the Ascend sleep-mode backend."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 from vllm.device_allocator.sleep_mode_backend import SleepModeBackendFactory
@@ -49,6 +49,40 @@ def test_backend_resume_and_discard(allocator):
     backend.discard(("kv_cache",))
     allocator.discard.assert_called_once_with(("kv_cache",))
     assert backend.state() == "SUSPENDED"
+
+
+def test_graph_resume_waits_for_model_tags(allocator):
+    backend = CaMemBackend()
+    assert backend.resume_for_graph_reuse(["weights"], complete=False)
+    allocator.wake_up.assert_called_once_with(["weights"], defer_cudagraph=True)
+    assert backend.state() == "RESUMING"
+    assert backend.resume_for_graph_reuse(["kv_cache"], complete=True)
+    assert allocator.wake_up.call_args_list[-2:] == [
+        call(["kv_cache"], defer_cudagraph=True),
+        call(["cudagraph"]),
+    ]
+    assert backend.state() == "RUNNING"
+
+
+def test_graph_resume_reports_recoverable_graph_failure(allocator):
+    backend = CaMemBackend()
+    allocator.wake_up.side_effect = [None, RuntimeError("restore failed")]
+    assert not backend.resume_for_graph_reuse(None, complete=True)
+    assert backend.state() == "RESUMING"
+    allocator.pointer_to_data = {1: SimpleNamespace(is_asleep=True)}
+    with pytest.raises(RuntimeError, match="asleep allocations"):
+        backend.finish_graph_recovery()
+    allocator.pointer_to_data = {}
+    backend.finish_graph_recovery()
+    assert backend.state() == "RUNNING"
+
+
+def test_graph_resume_rejects_indeterminate_native_state(allocator):
+    backend = CaMemBackend()
+    allocator.wake_up.side_effect = [None, RuntimeError("restore failed")]
+    allocator._check_memory_state.side_effect = RuntimeError("restart the worker")
+    with pytest.raises(RuntimeError, match="restart the worker"):
+        backend.resume_for_graph_reuse(None, complete=True)
 
 
 def test_backend_accepts_allocator_factory(allocator):
