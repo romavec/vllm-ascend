@@ -335,8 +335,15 @@ class RlConfig:
 
     enabled: bool = False
     sleep_mode_extra_cleanup: bool = False
+    sleep_mode_graph_reuse: bool = False
     enable_training_consistency: bool = False
     enable_batch_invariant: bool = False
+
+    @model_validator(mode="after")
+    def _validate_graph_reuse(self):
+        if self.sleep_mode_graph_reuse and not (self.enabled and self.sleep_mode_extra_cleanup):
+            raise ValueError("sleep_mode_graph_reuse requires rl_config.enabled and sleep_mode_extra_cleanup")
+        return self
 
     def apply(self, ascend_config: AscendConfig) -> None:
         if not self.enabled:
@@ -791,6 +798,8 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.rl_config.sleep_mode_graph_reuse and not vc.model_config.enable_sleep_mode:
+            raise ValueError("sleep_mode_graph_reuse requires enable_sleep_mode")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:

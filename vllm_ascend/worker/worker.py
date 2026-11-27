@@ -79,7 +79,6 @@ from vllm.v1.worker.startup_plan import (
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager
 
-import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.batch_invariant import init_batch_invariance
@@ -93,7 +92,12 @@ from vllm_ascend.core.kv_cache_placement import (
 from vllm_ascend.cpu_binding import bind_cpus
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
-from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
+from vllm_ascend.device_allocator.sleep_mem_optimized import (
+    SleepWakeupManager,
+    serialized_model_execution,
+    serialized_sleep_transition,
+)
+from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
@@ -122,6 +126,7 @@ from vllm_ascend.utils import (
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
 )
+from vllm_ascend.worker.signal_utils import preserve_termination_handlers
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -241,7 +246,12 @@ class NPUWorker(GPUWorker):
             self.cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[self.cache_config.cache_dtype]
 
         self.npugraph_memory_bytes = 0
-        self.sleep_wakeup_manager = SleepWakeupManager(vllm_config, self, lambda: getattr(self, "model_runner", None))
+        self.sleep_wakeup_manager = SleepWakeupManager(
+            vllm_config,
+            self,
+            lambda: getattr(self, "model_runner", None),
+            graph_reuse_enabled=get_ascend_config().rl_config.sleep_mode_graph_reuse is True,
+        )
 
         # FixMe: this is a patch to fix the issue cause by https://github.com/vllm-project/vllm/commit/de94289a98d7ec52a5ef02719e01a1db8b505170
         from vllm.model_executor.layers.linear import WEIGHT_LOADER_V2_SUPPORTED
@@ -369,10 +379,18 @@ class NPUWorker(GPUWorker):
 
         return apply_process_metrics_level(level)
 
+    @serialized_sleep_transition
     def sleep(self, level: int = 1) -> None:
         # Resolve the backend before cleanup or KV unregistration so a bad
         # backend configuration leaves the worker state intact.
         backend = self.sleep_mode_backend
+        reuse = (
+            self.sleep_wakeup_manager.graph_reuse
+            if get_ascend_config().rl_config.sleep_mode_graph_reuse is True
+            else None
+        )
+        if reuse is not None and not reuse.allow_sleep(level):
+            return
         self.synchronize_device()
         free_bytes_before_sleep = torch.npu.mem_get_info()[0]
         # Level 2 keeps everything the weight update does not rewrite; the
@@ -382,7 +400,10 @@ class NPUWorker(GPUWorker):
         rl_config = get_ascend_config().rl_config
         cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
         if cleanup_enabled:
-            self.sleep_wakeup_manager.sleep()
+            if reuse is None:
+                self.sleep_wakeup_manager.sleep()
+            else:
+                self.sleep_wakeup_manager.sleep(level)
         self.synchronize_device()
 
         global_te.unregister_buffer()
@@ -399,7 +420,17 @@ class NPUWorker(GPUWorker):
             used_bytes / GiB_bytes,
         )
 
+    @serialized_sleep_transition
     def wake_up(self, tags: list[str] | None = None) -> None:
+        reuse = (
+            self.sleep_wakeup_manager.graph_reuse
+            if get_ascend_config().rl_config.sleep_mode_graph_reuse is True
+            else None
+        )
+        if reuse is not None:
+            reuse.require_healthy()
+            if reuse.state == "READY":
+                return
         nz_mode = get_ascend_config().weight_nz_mode
         if nz_mode:
             raise ValueError(
@@ -408,14 +439,37 @@ class NPUWorker(GPUWorker):
                 "or enable additional_config.rl_config (enabled: true) which disables NZ "
                 "automatically."
             )
-        self.sleep_mode_backend.resume(tags)
-        if tags is None or "kv_cache" in tags:
-            global_te.reregister_buffer()
-
+        backend = self.sleep_mode_backend
+        restore_error = None
+        graph_backend: CaMemBackend | None = None
+        graph_restored = True
+        try:
+            if reuse is not None and reuse.reusing:
+                if not isinstance(backend, CaMemBackend):
+                    raise RuntimeError("ACL graph reuse requires the CaMem sleep backend")
+                graph_backend = backend
+                graph_restored = graph_backend.resume_for_graph_reuse(tags, complete=reuse.complete_after(tags))
+                if not graph_restored:
+                    reuse.reason = "graph_pool_restore_failed"
+                    reuse.signature = None
+            else:
+                backend.resume(tags)
+            if tags is None or "kv_cache" in tags:
+                global_te.reregister_buffer()
+        except Exception as error:
+            if reuse is None:
+                raise
+            restore_error = error
+            logger.exception("Sleep allocation restore failed on this rank")
+        if reuse is not None and not reuse.unanimous(restore_error is None):
+            raise RuntimeError(
+                "Sleep allocation restore failed on at least one rank; restart all workers"
+            ) from restore_error
         rl_config = get_ascend_config().rl_config
-        cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
-        if cleanup_enabled:
+        if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
             self.sleep_wakeup_manager.wakeup(tags)
+        if not graph_restored and graph_backend is not None:
+            graph_backend.finish_graph_recovery()
         self.synchronize_device()
 
     def _check_nz_disabled(self) -> None:
@@ -437,6 +491,7 @@ class NPUWorker(GPUWorker):
         # and refreshes the model runner once the target weights are in place.
         super()._start_weight_update()
 
+    @serialized_sleep_transition
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
@@ -460,12 +515,22 @@ class NPUWorker(GPUWorker):
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
-        if model_runner := getattr(self, "model_runner", None):
-            shutdown_fn = getattr(model_runner, "shutdown", None)
-            if callable(shutdown_fn):
-                shutdown_fn()
-        if self._static_kernel_runtime_initialized:
-            self._release_static_kernel_runtime()
+        manager = getattr(self, "sleep_wakeup_manager", None)
+        reuse_enabled = isinstance(manager, SleepWakeupManager) and manager.graph_reuse is not None
+        try:
+            if reuse_enabled and manager is not None:
+                manager.shutdown()
+            if model_runner := getattr(self, "model_runner", None):
+                shutdown_fn = getattr(model_runner, "shutdown", None)
+                if callable(shutdown_fn):
+                    shutdown_fn()
+        finally:
+            try:
+                if reuse_enabled and CaMemAllocator.instance is not None:
+                    CaMemAllocator.instance.shutdown()
+            finally:
+                if self._static_kernel_runtime_initialized:
+                    self._release_static_kernel_runtime()
         if engram_error is not None:
             raise engram_error
 
@@ -606,6 +671,7 @@ class NPUWorker(GPUWorker):
 
         return device
 
+    @preserve_termination_handlers()
     def init_device(self):
         # NOTE: KEEP device the member of `NPUWorker`, as it will be checked
         # in ray scenario. see https://github.com/vllm-project/vllm/pull/26845
@@ -921,6 +987,7 @@ class NPUWorker(GPUWorker):
             self.torch_allocated / GiB_bytes,
         )
 
+    @serialized_model_execution
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -977,11 +1044,13 @@ class NPUWorker(GPUWorker):
         # non-last PP ranks.
         return None
 
+    @serialized_model_execution
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
         output = self.model_runner.sample_tokens(grammar_output)
         return output
 
+    @preserve_termination_handlers()
     def load_model(self) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
@@ -1030,6 +1099,7 @@ class NPUWorker(GPUWorker):
                 self.model_runner.get_model(),
             )
 
+    @preserve_termination_handlers()
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()

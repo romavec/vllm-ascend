@@ -22,7 +22,7 @@ from collections.abc import Callable, Collection
 
 from vllm.device_allocator.sleep_mode_backend import CuMemBackend, SleepModeBackendFactory
 
-from vllm_ascend.device_allocator.camem import CaMemAllocator
+from vllm_ascend.device_allocator.camem import ACL_GRAPH_TAG, CaMemAllocator
 
 
 class CaMemBackend(CuMemBackend):
@@ -43,6 +43,30 @@ class CaMemBackend(CuMemBackend):
     def resume(self, tags: list[str] | None = None) -> None:
         self._state = "RESUMING"
         self._allocator().wake_up(tags)
+        self._state = "RUNNING"
+
+    def resume_for_graph_reuse(self, tags: list[str] | None, *, complete: bool) -> bool:
+        """Restore model allocations first. A recoverable graph mapping failure requires recapture."""
+        self._state = "RESUMING"
+        allocator = self._allocator()
+        allocator.wake_up(tags, defer_cudagraph=True)
+        if not complete:
+            return True
+        try:
+            allocator.wake_up([ACL_GRAPH_TAG])
+        except RuntimeError:
+            # Native unmap errors leave ownership indeterminate; all ranks must stop.
+            allocator._check_memory_state()
+            return False
+        self._state = "RUNNING"
+        return True
+
+    def finish_graph_recovery(self) -> None:
+        """Publish RUNNING only after the old graph allocations were released."""
+        allocator = self._allocator()
+        allocator._check_memory_state()
+        if any(data.is_asleep for data in allocator.pointer_to_data.values()):
+            raise RuntimeError("CaMem still has asleep allocations after graph recovery")
         self._state = "RUNNING"
 
     def discard(self, tags: tuple[str, ...]) -> None:
