@@ -214,7 +214,7 @@ class TestCaMem(PytestBase):
         torch.npu.synchronize()
 
         graph = torch.npu.NPUGraph()
-        with allocator.aclgraph_pool() as pool_id, torch.npu.graph(graph, pool=pool_id, stream=stream):
+        with allocator.cudagraph_pool() as pool_id, torch.npu.graph(graph, pool=pool_id, stream=stream):
             intermediate = x * 2
             output = intermediate + 3
         assert len(allocator.allocator_and_pools[camem_module.ACL_GRAPH_TAG]) == 1
@@ -506,7 +506,7 @@ class TestCaMem(PytestBase):
             allocator.wake_up()
         npu_empty_cache.assert_called_once_with()
 
-    def test_aclgraph_pool_reuses_pool_and_restores_tag(self, monkeypatch):
+    def test_cudagraph_pool_reuses_pool_and_restores_tag(self, monkeypatch):
         allocator = CaMemAllocator.get_instance()
         monkeypatch.setattr(allocator, "allocator_and_pools", {})
         monkeypatch.setattr(allocator, "current_tag", "weights")
@@ -517,15 +517,20 @@ class TestCaMem(PytestBase):
             patch.object(torch.npu.memory, "MemPool", return_value=pool) as create_pool,
             patch.object(torch.npu.memory, "use_mem_pool") as enter_pool,
         ):
-            with allocator.aclgraph_pool() as first:
+            with allocator.cudagraph_pool() as first:
                 assert first == pool.id
-                assert allocator.current_tag == camem_module.ACL_GRAPH_TAG
+                assert allocator.current_tag == "cudagraph"
             assert allocator.current_tag == "weights"
-            with pytest.raises(RuntimeError, match="capture failed"), allocator.aclgraph_pool() as second:
+            with pytest.raises(RuntimeError, match="capture failed"), allocator.cudagraph_pool() as second:
                 assert second == first
                 raise RuntimeError("capture failed")
             assert allocator.current_tag == "weights"
-            assert create_allocator.call_count == create_pool.call_count == 1
+            create_allocator.assert_called_once_with(
+                allocator.python_malloc_callback,
+                allocator.python_free_callback,
+                allocator.python_free_complete_callback,
+            )
+            create_pool.assert_called_once_with(create_allocator.return_value._allocator)
             enter_pool.assert_not_called()
 
     def test_failed_unmap_does_not_mark_allocation_asleep(self, monkeypatch):

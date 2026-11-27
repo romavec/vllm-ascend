@@ -29,7 +29,7 @@ from vllm.device_allocator.cumem import CuMemAllocator
 from vllm.logger import logger
 from vllm.utils.system_utils import find_loaded_library
 
-ACL_GRAPH_TAG = "acl_graph"
+ACL_GRAPH_TAG = "cudagraph"
 
 camem_available = False
 try:
@@ -346,8 +346,13 @@ class CaMemAllocator(CuMemAllocator):
                         data.cpu_backup_tensor = None
                 data.is_asleep = False
 
+    def _get_pluggable_allocator(self) -> torch.npu.memory.NPUPluggableAllocator:
+        return get_pluggable_allocator(
+            self.python_malloc_callback, self.python_free_callback, self.python_free_complete_callback
+        )
+
     @contextmanager
-    def aclgraph_pool(self) -> Iterator[tuple[int, int]]:
+    def cudagraph_pool(self) -> Iterator[tuple[int, int]]:
         """Tag graph-capture allocations and yield a persistent NPU pool id.
 
         capture_begin itself routes allocations into the pool. Entering
@@ -355,9 +360,7 @@ class CaMemAllocator(CuMemAllocator):
         The caller must serialize capture with all other allocator use.
         """
         if ACL_GRAPH_TAG not in self.allocator_and_pools:
-            allocator = get_pluggable_allocator(
-                self.python_malloc_callback, self.python_free_callback, self.python_free_complete_callback
-            )
+            allocator = self._get_pluggable_allocator()
             pool = torch.npu.memory.MemPool(allocator._allocator)
             # Match CuMemAllocator's per-tag list inventory, including for
             # the single persistent pool shared by all graph capture sizes.
