@@ -237,7 +237,7 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto"):
     import torch
 
     config = SimpleNamespace(
-        model_config=SimpleNamespace(dtype=torch.float16),
+        model_config=SimpleNamespace(dtype=torch.float16, enable_sleep_mode=False),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         parallel_config=SimpleNamespace(enable_fault_tolerance=False),
         kernel_config=SimpleNamespace(ir_op_priority=SimpleNamespace(set_default=Mock())),
