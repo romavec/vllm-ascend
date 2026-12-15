@@ -286,12 +286,13 @@ class TestCaMem(PytestBase):
         allocator = _npu_camem_allocator
         data = AllocationData((1, 10, 1000, 0), "weights")
         allocator.pointer_to_data = {1000: data}
-        allocator._python_free_callback = Mock(return_value=data.handle)
         pool = MagicMock()
         pool.snapshot.return_value = [{"address": 1000, "allocated_size": 0}]
 
-        allocator._trim(pool)
+        with patch.object(allocator, "_python_free_callback", return_value=data.handle) as free:
+            allocator._trim(pool)
 
+        free.assert_called_once_with(1000)
         mock_unmap.assert_called_once_with(data.handle)
 
     def test_trim_real_pool_release_after_idle_allocation(self, _npu_camem_allocator):
@@ -481,7 +482,8 @@ class TestCaMem(PytestBase):
     def test_cpu_backup_npu_pageable_fallback_sleep_wake_roundtrip(self, _npu_camem_allocator, monkeypatch):
         unregister = Mock()
         fake_ops = SimpleNamespace(
-            register_pinned_host_mmap=Mock(side_effect=RuntimeError("forced pinning failure")),
+            # An exception instance retains its traceback and the live NPU tensor past pool teardown.
+            register_pinned_host_mmap=Mock(side_effect=RuntimeError),
             unregister_pinned_host_mmap=unregister,
         )
         monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=fake_ops))
