@@ -1146,6 +1146,13 @@ def graph_offload_requested(config: VllmConfig) -> bool:
     ):
         return False
 
+    # PP stages can resolve different graph modes but must enter HCCL cleanup together.
+    if config.parallel_config.pipeline_parallel_size != 1:
+        logger.warning_once(
+            "Ignoring sleep_mode_offload_cudagraph: CaMem graph offload requires pipeline_parallel_size=1."
+        )
+        return False
+
     # TODO: Route piecewise wrappers and draft managers through CaMem before widening this gate.
     mode = config.compilation_config.cudagraph_mode
     if mode != CUDAGraphMode.FULL_DECODE_ONLY or config.speculative_config is not None:

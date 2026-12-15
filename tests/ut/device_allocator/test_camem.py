@@ -155,32 +155,36 @@ class TestCaMem(PytestBase):
         stream.wait_stream(torch.npu.current_stream())
         with torch.npu.stream(stream):
             for _ in range(3):
-                warm = x * 2 + 3
+                warm = x * 2 + other
         torch.npu.current_stream().wait_stream(stream)
         del warm
         torch.npu.synchronize()
 
         graph = torch.npu.NPUGraph()
         with allocator.cudagraph_pool() as pool_id, torch.npu.graph(graph, pool=pool_id, stream=stream):
+            const = torch.empty_like(x)
             intermediate = x * 2
-            output = intermediate + 3
+            output = intermediate + const
         assert len(allocator.allocator_and_pools["cudagraph"]) == 1
-        graph_pointers = (intermediate.data_ptr(), output.data_ptr())
+        graph_pointers = (const.data_ptr(), intermediate.data_ptr(), output.data_ptr())
         for cycle in range(10):
             x.fill_(cycle + 1)
+            # Replay only reads this graph-pool tensor. A stale backup must fail on the next cycle.
+            value = cycle + 3
+            const.fill_(value)
             allocator.sleep(offload_tags=("weights", "cudagraph"))
             assert all(data.is_asleep for data in allocator.pointer_to_data.values())
             allocator.wake_up()
             graph.replay()
             torch.npu.synchronize()
             assert (x.data_ptr(), other.data_ptr()) == pointers
-            assert (intermediate.data_ptr(), output.data_ptr()) == graph_pointers
-            assert torch.equal(output.cpu(), torch.full_like(output.cpu(), 2 * (cycle + 1) + 3))
+            assert (const.data_ptr(), intermediate.data_ptr(), output.data_ptr()) == graph_pointers
+            assert torch.equal(output.cpu(), torch.full_like(output, 2 * (cycle + 1) + value, device="cpu"))
 
         if destroy_asleep:
             allocator.sleep(offload_tags=("weights", "cudagraph"))
         graph.reset()
-        del graph, output, intermediate
+        del graph, output, intermediate, const
         gc.collect()
         assert "cudagraph" in allocator.allocator_and_pools
         assert len(allocator.allocator_and_pools["weights"]) == 2

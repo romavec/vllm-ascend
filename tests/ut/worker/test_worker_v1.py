@@ -473,18 +473,21 @@ class TestNPUWorker(TestBase):
         mock_get_config.return_value = SimpleNamespace(
             rl_config=SimpleNamespace(enabled=True, sleep_mode_extra_cleanup=True)
         )
-        for mode, spec, offload in (
-            (CUDAGraphMode.FULL_DECODE_ONLY, None, True),
-            (CUDAGraphMode.PIECEWISE, None, False),
-            (CUDAGraphMode.FULL_AND_PIECEWISE, None, False),
-            (CUDAGraphMode.FULL_DECODE_ONLY, SimpleNamespace(method="eagle"), False),
+        for mode, spec, pp_size, offload in (
+            (CUDAGraphMode.FULL_DECODE_ONLY, None, 1, True),
+            (CUDAGraphMode.PIECEWISE, None, 1, False),
+            (CUDAGraphMode.FULL_AND_PIECEWISE, None, 1, False),
+            (CUDAGraphMode.FULL_DECODE_ONLY, SimpleNamespace(method="eagle"), 1, False),
+            (CUDAGraphMode.FULL, None, 2, False),
+            (CUDAGraphMode.FULL_DECODE_ONLY, None, 2, False),
         ):
-            with self.subTest(mode=mode, spec=spec):
+            with self.subTest(mode=mode, spec=spec, pp_size=pp_size):
                 worker = NPUWorker.__new__(NPUWorker)
                 worker.model_runner = MagicMock()
                 _attach_sleep_backend(worker)
                 worker.model_config.sleep_mode_offload_cudagraph = True
                 worker.vllm_config.compilation_config = SimpleNamespace(cudagraph_mode=mode)
+                worker.vllm_config.parallel_config = SimpleNamespace(pipeline_parallel_size=pp_size)
                 worker.vllm_config.speculative_config = spec
 
                 with patch("vllm_ascend.worker.worker.logger.warning_once") as warn:

@@ -84,7 +84,9 @@ CaMem backend to keep captured ACL graphs across sleep and wake. The equivalent
 server flags are `--enable-sleep-mode --sleep-mode-offload-cudagraph`.
 
 Only the target model's decode graphs use the CaMem pool. The resolved graph
-mode must be `FULL_DECODE_ONLY` and speculative decoding must be disabled.
+mode must be `FULL_DECODE_ONLY`, pipeline parallel size must be 1, and
+speculative decoding must be disabled. Pipeline stages can resolve different
+graph modes and must agree on whether to run HCCL cleanup.
 Otherwise, Ascend warns once and ignores graph offload. Capture uses the
 regular pool and `rl_config.sleep_mode_extra_cleanup` retains its usual behavior.
 
@@ -110,9 +112,9 @@ llm = LLM(
 
 When graph offload is active, sleep keeps the graph objects, their virtual addresses and
 their HCCL communicators alive. The capture pool lives until worker shutdown.
-If `rl_config.sleep_mode_extra_cleanup` is also enabled, graph offload takes
-precedence. The worker logs a warning once and skips extra cleanup to preserve
-the captured ACL graphs and HCCL communicators.
+For eligible configurations, enabling `sleep_mode_offload_cudagraph` takes
+precedence over `rl_config.sleep_mode_extra_cleanup`. The worker warns once
+and skips extra cleanup even if the decode capture size list is empty.
 
 - **At capture**, the opt-in allocates graph pages in the CaMem graph pool.
   Capture errors propagate to the caller.

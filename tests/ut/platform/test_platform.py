@@ -2853,6 +2853,7 @@ def test_graph_offload_requested(sleep_enabled, backend, graph_mode, speculative
             enable_sleep_mode=sleep_enabled, sleep_mode_backend=backend, sleep_mode_offload_cudagraph=True
         ),
         compilation_config=SimpleNamespace(cudagraph_mode=graph_mode),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         speculative_config=speculative_config,
     )
     with patch("vllm_ascend.platform.logger.warning_once") as warn:
