@@ -147,3 +147,71 @@ def test_mrv2_extended_capture_sizes_use_camem_graph_pool(monkeypatch):
         model.llm_engine.engine_core.shutdown(timeout=20)
         del model
         gc.collect()
+
+
+@pytest.fixture
+def camem_allocator():
+    torch.npu.set_device(0)
+    allocator = CaMemAllocator.get_instance()
+    assert not allocator.pointer_to_data and not allocator.allocator_and_pools
+    yield allocator
+    if any(data.is_asleep for data in allocator.pointer_to_data.values()):
+        allocator.wake_up()
+    gc.collect()
+    torch.npu.synchronize()
+    allocator.release_pools()
+
+
+@pytest.mark.parametrize("destroy_asleep", [False, True], ids=["awake", "asleep"])
+def test_mixed_pools_graph_replay_and_release(camem_allocator, destroy_asleep):
+    allocator = camem_allocator
+    with allocator.use_memory_pool("weights"):
+        x = torch.ones(1 << 20, device="npu")
+    with allocator.use_memory_pool("weights"):
+        other = torch.full_like(x, 7)
+    assert len(allocator.allocator_and_pools["weights"]) == 2
+    pointers = (x.data_ptr(), other.data_ptr())
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        for _ in range(3):
+            warm = x * 2 + other
+    torch.npu.current_stream().wait_stream(stream)
+    del warm
+    torch.npu.synchronize()
+
+    graph = torch.npu.NPUGraph()
+    with allocator.cudagraph_pool() as pool_id, torch.npu.graph(graph, pool=pool_id, stream=stream):
+        const = torch.empty_like(x)
+        intermediate = x * 2
+        output = intermediate + const
+    assert len(allocator.allocator_and_pools["cudagraph"]) == 1
+    graph_pointers = (const.data_ptr(), intermediate.data_ptr(), output.data_ptr())
+    for cycle in range(10):
+        x.fill_(cycle + 1)
+        # Replay only reads this graph-pool tensor. A stale backup must fail on the next cycle.
+        value = cycle + 3
+        const.fill_(value)
+        allocator.sleep(offload_tags=("weights", "cudagraph"))
+        assert all(data.is_asleep for data in allocator.pointer_to_data.values())
+        allocator.wake_up()
+        graph.replay()
+        torch.npu.synchronize()
+        assert (x.data_ptr(), other.data_ptr()) == pointers
+        assert (const.data_ptr(), intermediate.data_ptr(), output.data_ptr()) == graph_pointers
+        assert torch.equal(output.cpu(), torch.full_like(output, 2 * (cycle + 1) + value, device="cpu"))
+
+    if destroy_asleep:
+        allocator.sleep(offload_tags=("weights", "cudagraph"))
+    graph.reset()
+    del graph, output, intermediate, const
+    gc.collect()
+    assert "cudagraph" in allocator.allocator_and_pools
+    assert len(allocator.allocator_and_pools["weights"]) == 2
+    allocator.wake_up(tags=["weights"])
+    assert torch.equal(other.cpu(), torch.full_like(other.cpu(), 7))
+    del x, other
+    gc.collect()
+    allocator.release_pools()
+    torch.npu.synchronize()
+    assert not allocator.pointer_to_data
