@@ -37,6 +37,7 @@ class SleepGraphReuseProbe:
         @wraps(run_fullgraph)
         def count_replay(*args, **kwargs):
             owner = manager_ref()
+            assert owner is not None, "The graph manager must be alive during replay"
             result = run_fullgraph(owner, *args, **kwargs)
             owner.sleep_graph_replays += 1
             return result
