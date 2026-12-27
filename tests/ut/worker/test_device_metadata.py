@@ -20,7 +20,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.compilation.cudagraph_pool import capture_outside_cumem_pool
-from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor
 
 import vllm_ascend.worker.device_metadata as device_metadata
@@ -550,24 +549,19 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "offload,profile_only,use_camem",
-    [(True, False, True), (True, True, False), (False, False, False)],
+    "graph_offload,profile_only",
+    [(True, False), (True, True), (False, False)],
     ids=["opted-in", "profile-only", "opted-out"],
 )
-def test_capture_uses_camem_only_for_graph_offload(monkeypatch, offload, profile_only, use_camem):
+def test_capture_uses_camem_only_for_graph_offload(monkeypatch, graph_offload, profile_only):
     from vllm_ascend.worker.v2 import aclgraph_utils
 
     manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
-    manager.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            enable_sleep_mode=True, sleep_mode_backend="camem", sleep_mode_offload_cudagraph=offload
-        ),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
-        speculative_config=None,
-    )
+    manager.vllm_config = SimpleNamespace()
     resident_pool, camem_pool = (0, 0), (0, 1)
     manager.pool = resident_pool
+    use_camem = graph_offload and not profile_only
+    monkeypatch.setattr(aclgraph_utils, "graph_offload_requested", lambda _: graph_offload)
     get_pool = Mock(return_value=nullcontext(camem_pool))
     get_allocator = Mock(return_value=SimpleNamespace(cudagraph_pool=get_pool))
     monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)

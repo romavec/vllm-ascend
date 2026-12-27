@@ -88,18 +88,18 @@ inference.
 
 ## Experimental MRV2 graph restoration
 
-Enable graph restoration for RL rollout on Ascend 950DT and 950PR products
-to release graph memory during sleep and reuse the same decode graphs after
-wake. Live graph data is backed up in host memory.
+This option releases MRV2 target decode-graph memory during sleep and restores
+the same graphs after wake. It is intended for RL rollout on Ascend 950DT and
+950PR products. Live graph data is backed up in host memory.
 
-`sleep_mode_offload_cudagraph` controls whether sleep offloads target decode
-graph memory and restores it on wake. It accepts `True` or `False` and defaults
-to `False`. Use `True` when you need graph reuse across rollout cycles and
-the configuration meets the requirements below.
+| Parameter | Description | Default | Recommended value | Constraints |
+| --- | --- | --- | --- | --- |
+| `sleep_mode_offload_cudagraph` | Offload and restore target decode graphs through the CaMem pool | `False` | `True` only when graph reuse across rollout cycles is required | Requires sleep mode, the CaMem backend, MRV2 `FULL_DECODE_ONLY`, pipeline parallel size `1`, and speculative decoding disabled |
 
-Enable sleep mode with the CaMem backend and use MRV2 with
-`FULL_DECODE_ONLY`, pipeline parallel size 1, and speculative decoding
-disabled. Single-device replay (`TP=1`) has been validated.
+The option is experimental. Single-device replay (`TP=1`) is validated. Other
+tensor or pipeline layouts and speculative decoding use the regular graph pool
+with a warning. When enabled, graph restoration takes precedence over
+`rl_config.sleep_mode_extra_cleanup`, including an empty decode capture list.
 
 ```python
 llm = LLM(
@@ -114,13 +114,6 @@ llm = LLM(
 For serving, pass `--enable-sleep-mode --sleep-mode-offload-cudagraph` with
 the same compilation settings. For staged level 2 wake-up, wake weights,
 reload them in place, then wake KV cache before issuing decode requests.
-
-On eligible configurations, graph restoration takes precedence over
-`rl_config.sleep_mode_extra_cleanup`. vLLM Ascend warns and skips extra
-cleanup to preserve graphs and HCCL communicators, even with an empty decode
-capture list. If the graph mode, pipeline size, or speculative decoding
-configuration is unsupported, vLLM Ascend warns and uses the regular graph
-pool.
 
 ## Prepare Model Weights
 

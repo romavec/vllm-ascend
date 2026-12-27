@@ -16,8 +16,10 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -150,6 +152,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 # The connector keeps the raw page. Only the layer needs its state views.
                 if isinstance(layer.kv_cache, torch.Tensor):
                     layer.bind_kv_cache(layer.kv_cache)
+            # Keep worker add_request() aligned with the planner's resolved Mamba block size.
+            if isinstance(kv_cache_config, KVCacheConfig):
+                mamba_block_sizes = {spec.block_size for spec in get_mamba_groups(kv_cache_config)}
+                if len(mamba_block_sizes) == 1:
+                    self.cache_config.mamba_block_size = mamba_block_sizes.pop()
         super().initialize_kv_cache(kv_cache_config, block_tables)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -439,7 +446,6 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         def build_metadata(**kwargs):
             if pcp_context is not None and (
                 not getattr(input_batch, "is_dummy", False)
-                or getattr(input_batch, "is_cpp_profile", False)
                 or pcp_context.global_batch is not input_batch
                 or (
                     pcp_manager is not None
@@ -621,17 +627,27 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
             def bind_gdn_followers(metadata: dict[str, Any]) -> None:
                 # Complete the layer map and graph state writes before step hooks run.
-                graph_updates: dict[GDNGraphStateUpdater, list] = {}
+                graph_updates: dict[GDNGraphStateUpdater, list] = defaultdict(list)
+                conv_updates: dict[GDNGraphStateUpdater, list] = defaultdict(list)
+                pending: dict[GDNGraphStateUpdater, list] = defaultdict(list)
                 for group_id, group, builder, (first_layer, updater) in followers:
                     updated = builder.update_block_table(
                         metadata[first_layer],
                         group.map_to_kernel_block_table(block_tables[group_id]),
                         slot_mappings[group_id],
-                        graph_state_updates=graph_updates.setdefault(updater, []),
+                        graph_state_updates=graph_updates[updater],
+                        conv_index_updates=conv_updates[updater],
+                        defer_finalize=builder.batch_follower_finalize,
                     )
+                    if builder.batch_follower_finalize:
+                        pending[updater].append((builder, updated))
                     for layer_name in group.layer_names:
                         metadata[layer_name] = updated
                 for updater, updates in graph_updates.items():
+                    # Append last so the shared MTP column refresh runs first.
+                    if batch := pending.get(updater):
+                        first_builder, _ = batch[0]
+                        updates.append(partial(first_builder.finalize_followers, batch))
                     if updates:
                         updater.apply(updates)
 
